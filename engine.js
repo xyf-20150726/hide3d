@@ -29,6 +29,11 @@ const AMMO_REGEN = 6000;       // 每 6 秒自动补 1 发
 const POUNCE_TIME = 600;       // 扑咬全过程（毫秒）：先蓄力再冲出去
 const POUNCE_DASH = 8.5;       // 扑咬冲刺速度（米/秒）
 const MAX_Y = 3.6;             // 跳跃最高点（能跳上箱子再跳一次）
+const PUSH_MAX = 0.45;         // 一次推动道具最多移动多远
+const PUSH_CD = 90;            // 连续推同一个道具的间隔（毫秒）
+// 道具重量：越重推起来越慢（柜子不在这个体系里，柜子完全推不动）
+const PUSH_WEIGHT = { crate: 0.55, barrel: 0.5, bucket: 0.95, cart: 0.4, plant: 0.65, chair: 0.8, trash: 0.9, tank: 0.85 };
+const HIDE_ENERGY_BUFF = 1.3;  // 躲藏者攒能量快 30%（更容易攒出扑咬）
 
 // ---------- 地图生成（服务端权威，客户端只渲染） ----------
 function mulberry32(a) {
@@ -385,6 +390,52 @@ function blockedPoint(x, z, r) {
   return false;
 }
 
+// ---------- 推道具（柜子除外） ----------
+// 道具盒子在某处会不会压到墙/柱子/别的道具/柜子/诱饵，或者跑出场地
+function propSpotFree(room, box, nx, nz) {
+  const hw = box.w / 2, hd = box.d / 2;
+  if (Math.abs(nx) + hw > ARENA - 0.3 || Math.abs(nz) + hd > ARENA - 0.3) return false;
+  for (const w of MAP.walls) {
+    if (w === box) continue;
+    if (Math.abs(nx - w.x) < hw + w.w / 2 && Math.abs(nz - w.z) < hd + w.d / 2) return false;
+  }
+  for (const c of room.cabinets) {
+    if (Math.abs(nx - c.x) < hw + 0.56 && Math.abs(nz - c.z) < hd + 0.32) return false;
+  }
+  for (const d of room.decoys) {
+    if (Math.abs(nx - d.x) < hw + 0.56 && Math.abs(nz - d.z) < hd + 0.32) return false;
+  }
+  return true;
+}
+
+// 玩家推一下某个道具：能推就推一点，推不动（卡住/太重/柜子挡住）就不动
+function pushProp(room, p, index, dx, dz) {
+  const box = MAP.props[index];
+  if (!box || box.kind !== 'prop') return null;
+  const now = Date.now();
+  if (p.pushAt && now - p.pushAt < PUSH_CD) return null;
+  const dist = Math.hypot(box.x - p.x, box.z - p.z);
+  if (dist > 2.0) return null;
+  let ux = Number(dx), uz = Number(dz);
+  const L = Math.hypot(ux, uz);
+  if (!L) return null;
+  ux /= L; uz /= L;
+  p.pushAt = now;
+  const step = PUSH_MAX * (PUSH_WEIGHT[box.propType] || 0.6);
+  // 先试整体斜着推，再试只推一个轴（贴着墙时更容易推动）
+  for (const [mx, mz] of [[ux * step, uz * step], [ux * step, 0], [0, uz * step]]) {
+    if (!mx && !mz) continue;
+    if (propSpotFree(room, box, box.x + mx, box.z + mz)) {
+      box.x += mx; box.z += mz;
+      WALK = null;   // 地图变了，人机的寻路格子下次重新算
+      broadcast(room, { t: 'prop', i: index, x: +box.x.toFixed(2), z: +box.z.toFixed(2) });
+      return box;
+    }
+  }
+  return null;
+}
+
+
 // 躲藏者：找一个和自己同款的道具，贴着它站，看着就像多了一个杂物
 function blendSpot(b) {
   const same = MAP.props.filter(p => p.kind === 'prop' && p.propType === b.model);
@@ -685,14 +736,14 @@ function updateBots(room) {
       } else if (!b.rage && hunterSeesMe && distHunter < 9) {
         // 在视野里但还有点距离：别动，伪装的道具不会动
         // 只微调朝向，不产生位移
-      } else if (!b.rage && distHunter < 6) {
+      } else if (!b.rage && distHunter < 8) {
         // 调查员摸过来了（哪怕没看见我）：悄悄换个远点的落脚点
         if (!b.bot.fleeWp || Math.hypot(b.bot.fleeWp.x - b.x, b.bot.fleeWp.z - b.z) < 1.2) {
-          b.bot.fleeWp = pickWaypointFar(nearestHunter, 14);
+          b.bot.fleeWp = pickWaypointFar(nearestHunter, 16);
         }
         b.bot.wp = b.bot.fleeWp;
         b.bot.dwellUntil = 0;
-        botFollow(b, b.bot.fleeWp.x, b.bot.fleeWp.z, dt, 3.4);
+        botFollow(b, b.bot.fleeWp.x, b.bot.fleeWp.z, dt, 3.9);
       } else {
         b.bot.fleeWp = null;
         const nowMs = Date.now();
@@ -887,7 +938,7 @@ function doShoot(room, shooter, o, d) {
     if (q.team !== 'hide' || !q.alive || q === shooter) continue;
     if (room.phase === 'prepare') continue; // 准备阶段看不见，也打不到
     if (q.hideGrace && q.hideGrace > Date.now()) continue; // 刚吃完人隐身的那一下抓不到
-    const radius = q.hiding ? 1.0 : 0.8;
+    const radius = q.hiding ? 0.85 : 0.8;   // 伪装好的人更难被子弹蹭到
     const t = rayPlayer(o[0], o[1], o[2], dx, dy, dz, q, radius, shootCap);
     if (t !== null && t < bestT) { best = q; bestT = t; }
   }
@@ -1063,7 +1114,7 @@ function tick(room) {
       for (const q of room.players.values()) {
         if (q.team === 'hunt' && q.alive && Math.hypot(q.x - p.x, q.z - p.z) < ENERGY_NEAR) { near = true; break; }
       }
-      if (near) p.energy = Math.min(100, p.energy + ENERGY_RATE);
+      if (near) p.energy = Math.min(100, p.energy + ENERGY_RATE * HIDE_ENERGY_BUFF);
     }
 
     // 柜子里的东西 20 秒后重新刷出来（也可能一直是空的）
@@ -1214,6 +1265,12 @@ wss.on('connection', (ws) => {
         const y = Number(msg.y);
         me.y = Number.isFinite(y) ? Math.max(0, Math.min(MAX_Y, y)) : 0;
         clampPos(me);
+        break;
+      }
+      case 'push': {
+        if (me.team === 'none' || !me.alive) return;
+        if (room.phase !== 'playing' && room.phase !== 'rage') return;
+        pushProp(room, me, Number(msg.i), msg.dx, msg.dz);
         break;
       }
       case 'hide': {
