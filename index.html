@@ -1877,11 +1877,11 @@ function pushOutBox(pos, w, d, cx, cz, standY) {
   }
 }
 
-// 玩家是不是已经贴进这个盒子（用于决定"这一下算撞上道具、可以推"）
+// 玩家是不是已经贴到这个盒子上（贴着边缘就算，这样才能推得动）
 function overlapsBox(pos, w, d, cx, cz) {
   const hx = w / 2, hz = d / 2;
-  return pos.x > cx - hx - 0.02 && pos.x < cx + hx + 0.02 &&
-         pos.z > cz - hz - 0.02 && pos.z < cz + hz + 0.02;
+  return pos.x > cx - hx - PLAYER_R - 0.03 && pos.x < cx + hx + PLAYER_R + 0.03 &&
+         pos.z > cz - hz - PLAYER_R - 0.03 && pos.z < cz + hz + PLAYER_R + 0.03;
 }
 
 // 撞上道具就推它一下（真正的移动由房主那边的规则算，这里只发请求）
