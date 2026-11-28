@@ -563,10 +563,12 @@ function blockedAt(x, z, r) {
 // ==================================================
 let WALLS = [];
 let MAP = null;
+const propMeshes = new Map();   // 道具下标 → 3D 模型（被推动时跟位置）
 const worldGroup = new THREE.Group();
 scene.add(worldGroup);
 
 function clearWorld() {
+  propMeshes.clear();
   while (worldGroup.children.length) {
     const c = worldGroup.children.pop();
     c.traverse?.(o => { if (o.isMesh) { o.geometry?.dispose?.(); } });
@@ -634,6 +636,7 @@ function buildWorld(map) {
       g.position.set(w.x, 0, w.z);
       g.rotation.y = w.rot || 0;
       staticGroup.add(g);
+      propMeshes.set((map.props || []).indexOf(w), g);   // 记住下标，方便被推动时找到模型
     } else {
       const mesh = new THREE.Mesh(
         new THREE.BoxGeometry(w.w, w.h, w.d),
@@ -1180,6 +1183,16 @@ function handleMessage(m) {
       stateRef.decoys = m.decoys;
       stateRef.winner = m.winner;
       applyState(m);
+      break;
+    }
+    case 'prop': {
+      // 有人推动了道具：同步它的位置（碰撞体和模型都跟着动）
+      const box = MAP && MAP.props && MAP.props[m.i];
+      if (box) {
+        box.x = m.x; box.z = m.z;
+        const mesh = propMeshes.get(m.i);
+        if (mesh) mesh.position.set(m.x, 0, m.z);
+      }
       break;
     }
     case 'event': {
@@ -1864,6 +1877,28 @@ function pushOutBox(pos, w, d, cx, cz, standY) {
   }
 }
 
+// 玩家是不是已经贴进这个盒子（用于决定"这一下算撞上道具、可以推"）
+function overlapsBox(pos, w, d, cx, cz) {
+  const hx = w / 2, hz = d / 2;
+  return pos.x > cx - hx - 0.02 && pos.x < cx + hx + 0.02 &&
+         pos.z > cz - hz - 0.02 && pos.z < cz + hz + 0.02;
+}
+
+// 撞上道具就推它一下（真正的移动由房主那边的规则算，这里只发请求）
+let lastPushAt = 0;
+function tryPushProp(w) {
+  if (!MAP || !MAP.props) return;
+  const now = performance.now();
+  if (now - lastPushAt < 110) return;
+  const idx = MAP.props.indexOf(w);
+  if (idx < 0) return;
+  const dx = w.x - me.pos.x, dz = w.z - me.pos.z;
+  const L = Math.hypot(dx, dz);
+  if (L < 0.02) return;
+  lastPushAt = now;
+  net.send({ t: 'push', i: idx, dx: dx / L, dz: dz / L });
+}
+
 function collide(pos, y) {
   for (const w of WALLS) {
     const top = w.h || 1;
@@ -1872,6 +1907,7 @@ function collide(pos, y) {
       if (y >= top - 0.1) continue;
       if (vy > -0.6 && y >= top - CLIMB_ASSIST) continue;
       const [fw, fd] = footprint(w.w, w.d, w.rot);
+      if (overlapsBox(pos, fw, fd, w.x, w.z)) tryPushProp(w);   // 撞上去就把它推动一点
       pushOutBox(pos, fw, fd, w.x, w.z);
     } else {
       pushOutBox(pos, w.w, w.d, w.x, w.z);
@@ -1906,7 +1942,9 @@ function updateMovement(dt) {
   // 准备阶段调查员被锁定，不能提前冲出去
   const locked = stateRef.phase === 'prepare' && me.team === 'hunt';
   const canMove = me.alive && !spectating && !locked;
-  const speed = me.rage ? SPEED_RAGE : SPEED;
+  // 躲藏者腿脚更灵一点（跑起来快 15%），调查员保持原速
+  const baseSpeed = me.team === 'hide' ? SPEED * 1.15 : SPEED;
+  const speed = me.rage ? SPEED_RAGE : baseSpeed;
 
   // 跳跃（空格）：可以跳上箱子、柜子；跳上去还能再跳一次
   const ground = groundAt(me.pos.x, me.pos.z, me.pos.y);
