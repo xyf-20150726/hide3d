@@ -1928,8 +1928,7 @@ function collide(pos, y) {
       if (y >= top - 0.1) continue;
       if (vy > -0.6 && y >= top - CLIMB_ASSIST) continue;
       const [fw, fd] = footprint(w.w, w.d, w.rot);
-      if (overlapsBox(pos, fw, fd, w.x, w.z)) tryPushProp(w);   // 撞上去就把它推动一点
-      pushOutBox(pos, fw, fd, w.x, w.z);
+      if (overlapsBox(pos, fw, fd, w.x, w.z)) pushOutBox(pos, fw, fd, w.x, w.z);   // 道具都固定死，当墙用
     } else {
       pushOutBox(pos, w.w, w.d, w.x, w.z);
     }

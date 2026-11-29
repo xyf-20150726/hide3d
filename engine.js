@@ -1342,10 +1342,8 @@ wss.on('connection', (ws) => {
         break;
       }
       case 'push': {
-        if (me.team === 'none' || !me.alive) return;
-        if (room.phase !== 'playing' && room.phase !== 'rage') return;
-        pushProp(room, me, Number(msg.i), msg.dx, msg.dz);
-        break;
+        // 道具固定不动，推的请求直接不理
+        return;
       }
       case 'hide': {
         if (me.team !== 'hide' || !me.alive || me.rage) return;
