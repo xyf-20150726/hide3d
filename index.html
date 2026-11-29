@@ -814,6 +814,8 @@ const me = {
 };
 
 let pendingJoin = null;
+let gotYou = false;   // 是否已经收到"你这一局是什么身份"（没收到前不能判定淘汰）
+let youAt = 0;        // 收到身份消息的时刻，开局 2.5 秒内不判死
 
 // ==================================================
 // P2P 联机层（Apinator 频道：房主的浏览器就是服务器）
@@ -1148,6 +1150,7 @@ function handleMessage(m) {
   switch (m.t) {
     case 'joined': {
       myId = m.id;
+      gotYou = false;
       if (m.map) { MAP = m.map; buildWorld(m.map); }
       document.getElementById('join-screen').classList.add('hide');
       document.getElementById('lobby-screen').classList.remove('hide');
@@ -1161,6 +1164,8 @@ function handleMessage(m) {
     case 'you': {
       myTeam = m.team;
       myDead = false;
+      gotYou = true;
+      youAt = Date.now();
       spectating = m.spectator === 1;
       me.team = m.team;
       me.spectator = spectating;
@@ -1177,6 +1182,9 @@ function handleMessage(m) {
     case 'init': {
       // 玩家自己的出生位置由 state 同步
       if (m.map && !MAP) { MAP = m.map; buildWorld(m.map); }
+      // 新一局开始时先把上一局的死亡状态清干净
+      myDead = false;
+      document.getElementById('dead-screen').classList.add('hide');
       break;
     }
     case 'state': {
@@ -1263,7 +1271,9 @@ function applyState(m) {
       me.tc = self.tc || 0;
       me.dc = self.dc || 0;
       if (self.m >= 0) me.model = PROP_TYPES[self.m];
-      if (!me.alive && !myDead) {
+      if (!me.alive && !myDead && gotYou && (m.phase === 'playing' || m.phase === 'rage') && (Date.now() - youAt) > 2500) {
+        // 只有开打后、并且确认收到过自己的身份，状态里才允许判死
+        // （开局那几个状态包可能早于"你是谁"，直接信会误弹淘汰界面）
         myDead = true;
         showDead('unknown');
       }

@@ -1103,6 +1103,11 @@ function startGame(room) {
 
   room.phase = 'prepare';
   room.timer = PREPARE_TIME + PLAY_TIME;
+  room.startedAt = Date.now();
+  if (hide.length === 0 || hunt.length === 0) {
+    room.phase = 'lobby';
+    return event(room, '两方人数不对，开不了局：再等一个人或者打开人机补位', 'warn');
+  }
   room.winner = null;
   room.endText = '';
   room.decoys = [];
