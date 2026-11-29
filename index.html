@@ -1942,9 +1942,8 @@ function updateMovement(dt) {
   // 准备阶段调查员被锁定，不能提前冲出去
   const locked = stateRef.phase === 'prepare' && me.team === 'hunt';
   const canMove = me.alive && !spectating && !locked;
-  // 躲藏者腿脚更灵一点（跑起来快 15%），调查员保持原速
-  const baseSpeed = me.team === 'hide' ? SPEED * 1.15 : SPEED;
-  const speed = me.rage ? SPEED_RAGE : baseSpeed;
+  // 两队跑速一致，只有狂暴阶段变快
+  const speed = me.rage ? SPEED_RAGE : SPEED;
 
   // 跳跃（空格）：可以跳上箱子、柜子；跳上去还能再跳一次
   const ground = groundAt(me.pos.x, me.pos.z, me.pos.y);
