@@ -564,11 +564,13 @@ function blockedAt(x, z, r) {
 let WALLS = [];
 let MAP = null;
 const propMeshes = new Map();   // 道具下标 → 3D 模型（被推动时跟位置）
+const propWalls = [];           // 道具下标 → 碰撞盒子（和模型一起移动）
 const worldGroup = new THREE.Group();
 scene.add(worldGroup);
 
 function clearWorld() {
   propMeshes.clear();
+  propWalls.length = 0;
   while (worldGroup.children.length) {
     const c = worldGroup.children.pop();
     c.traverse?.(o => { if (o.isMesh) { o.geometry?.dispose?.(); } });
@@ -636,7 +638,10 @@ function buildWorld(map) {
       g.position.set(w.x, 0, w.z);
       g.rotation.y = w.rot || 0;
       staticGroup.add(g);
-      propMeshes.set((map.props || []).indexOf(w), g);   // 记住下标，方便被推动时找到模型
+      // 联网传过来的地图里 WALLS 和 MAP.props 是两份不同对象，必须按"第几个道具"来对应
+      w.pi = propWalls.length;
+      propWalls.push(w);
+      propMeshes.set(w.pi, g);
     } else {
       const mesh = new THREE.Mesh(
         new THREE.BoxGeometry(w.w, w.h, w.d),
@@ -928,7 +933,7 @@ function sendToNet(raw) {
     window.__p2p.lastMoveOut = raw;
     const now = Date.now();
     const gap = now - lastMoveAt;
-    if (gap < 190) {
+    if (gap < 100) {
       // 节流：攒着，等时间到了把最新位置发出去
       moveQueue = obj;
       if (!moveTimer) moveTimer = setTimeout(() => {
@@ -937,7 +942,7 @@ function sendToNet(raw) {
         const q = moveQueue; moveQueue = null;
         lastMoveAt = Date.now();
         try { apChan.trigger('client-in', { from: myUid, m: q }); } catch {}
-      }, 190 - gap);
+      }, 100 - gap);
       return;
     }
     lastMoveAt = now;
@@ -1038,7 +1043,7 @@ async function startHost() {
     window.__p2p.pub++;
     if (pendingStateBox.all) apChan.trigger('client-bc', { v: 'all', m: pendingStateBox.all });
     if (pendingStateBox.hunt) apChan.trigger('client-bc', { v: 'hunt', m: pendingStateBox.hunt });
-  }, 140);
+  }, 100);
 }
 
 async function joinRoom(code) {
@@ -1186,13 +1191,14 @@ function handleMessage(m) {
       break;
     }
     case 'prop': {
-      // 有人推动了道具：同步它的位置（碰撞体和模型都跟着动）
-      const box = MAP && MAP.props && MAP.props[m.i];
-      if (box) {
-        box.x = m.x; box.z = m.z;
-        const mesh = propMeshes.get(m.i);
-        if (mesh) mesh.position.set(m.x, 0, m.z);
-      }
+      // 有人推动了道具：模型、撞人的盒子、能站上去的顶面，三样都要一起动
+      const i = m.i;
+      const box = propWalls[i];
+      if (box) { box.x = m.x; box.z = m.z; }
+      const mb = MAP && MAP.props && MAP.props[i];
+      if (mb) { mb.x = m.x; mb.z = m.z; }
+      const mesh = propMeshes.get(i);
+      if (mesh) mesh.position.set(m.x, 0, m.z);
       break;
     }
     case 'event': {
@@ -1272,11 +1278,16 @@ function applyState(m) {
         }
         firstFrameDone = true;
       } else {
-        // 服务端强制纠正（比如被墙推开）：距离过大就拉回
+        // 和房主算出来的位置对不上时：差很多才硬拉回，差一点点就慢慢修，防止画面被拽得一跳一跳
         const dx = me.pos.x - self.x, dz = me.pos.z - self.z;
-        if (self.pb === 1 || Math.hypot(dx, dz) > 3) {
+        const err = Math.hypot(dx, dz);
+        if (self.pb === 1 || err > 3) {
           me.pos.x = self.x;
           me.pos.z = self.z;
+        } else if (err > 0.6) {
+          const k = 0.12;   // 每收到一次同步往前挪一小步
+          me.pos.x -= dx * k;
+          me.pos.z -= dz * k;
         }
       }
       me.yaw = me.yaw; // 自己控制
@@ -1890,7 +1901,7 @@ function tryPushProp(w) {
   if (!MAP || !MAP.props) return;
   const now = performance.now();
   if (now - lastPushAt < 110) return;
-  const idx = MAP.props.indexOf(w);
+  const idx = typeof w.pi === 'number' ? w.pi : MAP.props.indexOf(w);
   if (idx < 0) return;
   const dx = w.x - me.pos.x, dz = w.z - me.pos.z;
   const L = Math.hypot(dx, dz);
