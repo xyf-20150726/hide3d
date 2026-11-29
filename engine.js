@@ -745,8 +745,8 @@ function updateBots(room) {
       const hunterSeesMe = nearestHunter ? los(nearestHunter) : false;
 
       b.bot.tauntCd -= dt;
-      // 嘲讽会暴露位置：只在没被看见、且 20 米内有调查员时偶尔嘲讽
-      if (!b.rage && nearestHunter && distHunter < TAUNT_NEAR && !hunterSeesMe && b.bot.tauntCd <= 0 && Math.random() < 0.3) {
+      // 嘲讽会暴露位置：只在没被看见、且 20 米内有调查员时偶尔嘲讽（准备阶段不算）
+      if (!b.rage && room.phase !== 'prepare' && nearestHunter && distHunter < TAUNT_NEAR && !hunterSeesMe && b.bot.tauntCd <= 0 && Math.random() < 0.3) {
         b.energy = Math.min(100, b.energy + TAUNT_ENERGY);
         b.tauntUntil = Date.now() + TAUNT_TIME;
         b.bot.tauntCd = TAUNT_CD / 1000 + 0.5 + Math.random();
@@ -1174,13 +1174,16 @@ function tick(room) {
     }
 
     // 能量累积
-    for (const p of room.players.values()) {
-      if (p.team !== 'hide' || !p.alive || !p.hiding) continue;
-      let near = false;
-      for (const q of room.players.values()) {
-        if (q.team === 'hunt' && q.alive && Math.hypot(q.x - p.x, q.z - p.z) < ENERGY_NEAR) { near = true; break; }
+    // 能量累积（准备阶段不算，躲好了、正式开打才开始涨能量）
+    if (room.phase === 'playing' || room.phase === 'rage') {
+      for (const p of room.players.values()) {
+        if (p.team !== 'hide' || !p.alive || !p.hiding) continue;
+        let near = false;
+        for (const q of room.players.values()) {
+          if (q.team === 'hunt' && q.alive && Math.hypot(q.x - p.x, q.z - p.z) < ENERGY_NEAR) { near = true; break; }
+        }
+        if (near) p.energy = Math.min(100, p.energy + ENERGY_RATE * HIDE_ENERGY_BUFF);
       }
-      if (near) p.energy = Math.min(100, p.energy + ENERGY_RATE * HIDE_ENERGY_BUFF);
     }
 
     // 柜子里的东西 20 秒后重新刷出来（也可能一直是空的）
@@ -1355,6 +1358,10 @@ wss.on('connection', (ws) => {
       }
       case 'taunt': {
         if (me.team !== 'hide' || !me.alive) return;
+        if (room.phase === 'prepare') {
+          send(ws, { t: 'event', kind: 'warn', text: '还没开打，嘲不了' });
+          return;
+        }
         const now = Date.now();
         const remain = TAUNT_CD - (now - (me.tauntAt || 0));
         if (remain > 0) {
