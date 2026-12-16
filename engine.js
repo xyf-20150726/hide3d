@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 /**
  * 惊魂躲猫猫 3D —— 联机服务端
  * 启动：node server.js  → 浏览器打开 http://localhost:3000
@@ -509,6 +509,49 @@ function pickSafeWaypoint(threat, minD) {
   return fallback || pickWaypoint();
 }
 
+// 逃命落脚点：不再是纯随机，而是采样一堆格子打分
+// 分数考虑：离威胁够远、有遮挡、不是死胡同、路上别正好从威胁眼前穿过、别跟同伴挤
+function pickEscapeSpot(b, threat, room, hunters) {
+  if (!WALK) buildWalkGrid();
+  const others = [...room.players.values()].filter(q => q !== b && q.team === 'hide' && q.alive);
+  let best = null, bestScore = -1e9;
+  for (let i = 0; i < 34; i++) {
+    const w = pickWaypoint();
+    const dTh = threat ? Math.hypot(w.x - threat.x, w.z - threat.z) : 30;
+    const dSelf = Math.hypot(w.x - b.x, w.z - b.z);
+    if (dSelf < 2.5) continue;                  // 别原地打转
+    if (threat && dTh < 9) continue;            // 至少要跑出枪口范围
+    let score = Math.min(dTh, 20) * 1.4;        // 离威胁越远越好（20 米封顶）
+    if (threat && losBlocked(threat.x, threat.z, w.x, w.z)) score += 12;   // 有墙挡着最好
+    score -= dSelf * 0.55;                      // 但别跑太远浪费时间
+    // 路线上是不是会从威胁眼皮底下横穿过去
+    if (threat) {
+      const mid = { x: (b.x + w.x) / 2, z: (b.z + w.z) / 2 };
+      if (!losBlocked(threat.x, threat.z, mid.x, mid.z)) score -= 6;
+    }
+    // 死胡同：周围可走格太少，被堵住就完了
+    const ci = cellIdx(w.z) * GRID_N + cellIdx(w.x);
+    let free = 0;
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = w.x + dx, nz = w.z + dz;
+      if (!blockedPoint(nx, nz, 0.42)) free++;
+    }
+    score += free * 2.2;
+    // 别跟同伴挤一处
+    for (const q of others) {
+      const dq = Math.hypot(q.x - w.x, q.z - w.z);
+      if (dq < 3.5) score -= 7;
+    }
+    // 别的调查员在附近也算危险
+    for (const h of hunters || []) {
+      const dh = Math.hypot(h.x - w.x, h.z - w.z);
+      if (dh < 9) score -= (9 - dh) * 1.5;
+    }
+    if (score > bestScore) { bestScore = score; best = w; }
+  }
+  return best || pickSafeWaypoint(threat, 12);
+}
+
 // 这个落脚点是不是和别的躲藏者挤在一起（躲一堆容易被一起带走）
 function wpCrowded(room, bot, w) {
   for (const q of room.players.values()) {
@@ -761,13 +804,26 @@ function updateBots(room) {
 
       // ---- 躲藏者 AI：记住威胁、躲视线死角、只偷袭落单的、不跟同伴挤一起 ----
       const nowMs = Date.now();
-      // 被看见了就把这个位置记成"危险点"，7 秒内躲着走
-      if (!b.rage && hunterSeesMe && distHunter < 10) {
-        b.bot.threat = { x: nearestHunter.x, z: nearestHunter.z, until: nowMs + 7000 };
+      // 被看见了就把这个位置记成"危险点"，9 秒内躲着走
+      if (!b.rage && hunterSeesMe && distHunter < 13) {
+        b.bot.threat = { x: nearestHunter.x, z: nearestHunter.z, until: nowMs + 9000 };
       }
       const threat = (b.bot.threat && b.bot.threat.until > nowMs)
         ? b.bot.threat
-        : (nearestHunter && distHunter < 14 ? { x: nearestHunter.x, z: nearestHunter.z } : null);
+        : (nearestHunter && distHunter < 16 ? { x: nearestHunter.x, z: nearestHunter.z } : null);
+
+      // 跟踪"是不是被一直盯着"和"他是不是在朝我走过来"
+      if (hunterSeesMe) {
+        if (!b.bot.seenAt) { b.bot.seenAt = nowMs; b.bot.seenDist = distHunter; }
+        const closing = distHunter < (b.bot.seenDist || distHunter) - 0.15;
+        b.bot.seenDist = distHunter;
+        if (nowMs - b.bot.seenAt > 2200 && closing && distHunter < 9) {
+          // 一直被盯着、而且他真的在逼近——再装道具就是等死，直接开溜
+          b.bot.boltUntil = nowMs + 2500;
+        }
+      } else {
+        b.bot.seenAt = 0; b.bot.seenDist = distHunter;
+      }
 
       // 最近的这个调查员是不是"落单"（周围 7 米没有同伴）：落单才好偷袭，否则会被围
       const isolated = nearestHunter
@@ -776,34 +832,50 @@ function updateBots(room) {
       const canPounce = b.rage || b.energy >= 100;
 
       const nearHunters = hunters.filter(h => Math.hypot(h.x - b.x, h.z - b.z) < 10);
-      if (canPounce && distHunter <= POUNCE_RANGE && (b.rage || (isolated && nearHunters.length === 1))) {
+      const hunterEmpty = nearestHunter && nearestHunter.bullets <= 0;   // 他在换弹，这时候最安全
+
+      if (canPounce && distHunter <= POUNCE_RANGE && (b.rage || (isolated && nearHunters.length === 1) || hunterEmpty)) {
+        // 落单的、或者正在换弹的，冲上去扑
         doPounce(room, b);
-      } else if (canPounce && isolated && distHunter <= 12) {
-        // 盯着落单目标，但绕到他的侧面/背侧靠近（正面冲过去容易被一枪带走）
+      } else if (b.rage && nearestHunter) {
+        // 狂暴期：直接追着最近的调查员咬
+        botFollow(b, nearestHunter.x, nearestHunter.z, dt, 5.3);
+        b.bot.wp = null;
+      } else if (canPounce && (isolated || hunterEmpty) && distHunter <= 14) {
+        // 盯着落单/换弹的目标，绕到他的侧面、背侧靠近（正面冲过去容易被一枪带走）
         const ang = Math.atan2(b.z - nearestHunter.z, b.x - nearestHunter.x) + (b.bot.ambushSign || 1) * 0.6;
         const tx = nearestHunter.x + Math.cos(ang) * 2.2;
         const tz = nearestHunter.z + Math.sin(ang) * 2.2;
-        botFollow(b, tx, tz, dt, b.rage ? 5.4 : 4.0);
+        botFollow(b, tx, tz, dt, 4.2);
         b.bot.wp = null;
-      } else if (!b.rage && b.energy >= 100 && distHunter > 12) {
+      } else if (!b.rage && b.energy >= 100 && distHunter > 14) {
         // 现在不适合扑，先找有遮挡的地方蹲着等机会
         if (!b.bot.wp) b.bot.wp = blendSpot(b, threat);
-        botFollow(b, b.bot.wp.x, b.bot.wp.z, dt, 3.2);
-      } else if (!b.rage && hunterSeesMe && distHunter < 5.0) {
-        // 贴太近被盯着了：往有遮挡的方向溜，别直着跑
-        const safe = pickSafeWaypoint(nearestHunter, 9);
-        botFollow(b, safe.x, safe.z, dt, 4.4);
-        b.bot.wp = null;
-      } else if (!b.rage && hunterSeesMe && distHunter < 9) {
-        // 在视野里但还有点距离：别动，伪装的道具不会动
-      } else if (!b.rage && distHunter < 8) {
-        // 调查员摸过来了（哪怕没看见我）：挑一个视线被挡住、又离他足够远的落脚点
-        if (!b.bot.fleeWp || Math.hypot(b.bot.fleeWp.x - b.x, b.bot.fleeWp.z - b.z) < 1.2) {
-          b.bot.fleeWp = pickSafeWaypoint(nearestHunter, 15);
+        botFollow(b, b.bot.wp.x, b.bot.wp.z, dt, 3.6);
+      } else if (!b.rage && (b.bot.boltUntil > nowMs || (hunterSeesMe && distHunter < 5.0))) {
+        // 被贴身盯上、或者确定他在逼近：别装道具了，赶紧溜
+        if (!b.bot.fleeWp || Math.hypot(b.bot.fleeWp.x - b.x, b.bot.fleeWp.z - b.z) < 2.0) {
+          b.bot.fleeWp = pickEscapeSpot(b, nearestHunter, room, hunters);
+          // 逃跑时顺手放个诱饵分他的心
+          if (Date.now() - (b.decoyAt || 0) > DECOY_CD && Math.random() < 0.5) {
+            b.decoyAt = Date.now();
+            room.decoys.push({ x: b.x, z: b.z, expire: Date.now() + 12000, owner: b.id });
+            while (room.decoys.length > MAX_DECOYS) room.decoys.shift();
+          }
         }
         b.bot.wp = b.bot.fleeWp;
         b.bot.dwellUntil = 0;
-        botFollow(b, b.bot.fleeWp.x, b.bot.fleeWp.z, dt, 3.4);
+        botFollow(b, b.bot.fleeWp.x, b.bot.fleeWp.z, dt, 4.4);
+      } else if (!b.rage && hunterSeesMe && distHunter < 9) {
+        // 在视野里但还有点距离：别动，伪装的道具不会动
+      } else if (!b.rage && distHunter < 4.2) {
+        // 调查员真的摸到身边了（伪装成道具超过 2 米他也认不出来，所以只有贴脸才撤）
+        if (!b.bot.fleeWp || Math.hypot(b.bot.fleeWp.x - b.x, b.bot.fleeWp.z - b.z) < 2.0) {
+          b.bot.fleeWp = pickEscapeSpot(b, nearestHunter, room, hunters);
+        }
+        b.bot.wp = b.bot.fleeWp;
+        b.bot.dwellUntil = 0;
+        botFollow(b, b.bot.fleeWp.x, b.bot.fleeWp.z, dt, 4.2);
       } else {
         b.bot.fleeWp = null;
         // 走到点就蹲住不动（伪装生效），蹲 8~14 秒再换点
@@ -817,8 +889,16 @@ function updateBots(room) {
           b.bot.dwellUntil = 0;
           if (!b.bot.wp) {
             let w = b.rage ? pickWaypoint() : blendSpot(b, threat);
+            // 准备阶段：躲远点，别在调查员出生点附近扎堆
+            if (room.phase === 'prepare' && Math.hypot(w.x - 10, w.z - 10) < 12) {
+              for (let k = 0; k < 8; k++) {
+                const alt = blendSpot(b, threat);
+                if (Math.hypot(alt.x - 10, alt.z - 10) >= 12) { w = alt; break; }
+                w = alt;
+              }
+            }
             // 挑的点跟同伴挤在一处就换一个（一起被抓的风险太大）
-            if (!b.rage && wpCrowded(room, b, w)) w = pickSafeWaypoint(threat, 10);
+            if (!b.rage && wpCrowded(room, b, w)) w = pickEscapeSpot(b, threat, room, hunters);
             b.bot.wp = w;
           }
           // 准备阶段还没人看得见，赶紧跑到藏点；开打之后放轻脚步慢慢挪
@@ -851,7 +931,7 @@ function updateBots(room) {
             const len = Math.hypot(dx, dy, dz) || 1;
             if (blocked(b.x, 1.45, b.z, dx / len, dy / len, dz / len, len) !== null) return false;
             // 伪装好并且不动的，混在道具里，稍远一点就认不出来
-            if (h.hiding && d > 2.0) return false;
+            if (h.hiding && d > 1.4) return false;
             return true;
           });
           b.bot.spot = (cand.length && Math.random() < 0.4)
@@ -1004,7 +1084,9 @@ function doShoot(room, shooter, o, d) {
     if (q.team !== 'hide' || !q.alive || q === shooter) continue;
     if (room.phase === 'prepare') continue; // 准备阶段看不见，也打不到
     if (q.hideGrace && q.hideGrace > Date.now()) continue; // 刚吃完人隐身的那一下抓不到
-    const radius = q.hiding ? 1.0 : 0.8;   // 伪装好的人更容易被蹭到
+    const radius = q.hiding ? 0.7 : 0.8;   // 伪装好的目标更小一点
+    // 伪装成型的目标只有贴近了才认得出：超过 4.5 米，子弹就当打在一件普通道具上
+    if (q.hiding && Math.hypot(q.x - o[0], q.z - o[2]) > 4.5) continue;
     const t = rayPlayer(o[0], o[1], o[2], dx, dy, dz, q, radius, shootCap);
     if (t !== null && t < bestT) { best = q; bestT = t; }
   }
@@ -1469,3 +1551,4 @@ export { wss, rooms, roomList, MAP, PROP_TYPES, MAX_PER_TEAM };
 
 // 给浏览器端用的封装：接管一个虚拟客户端
 export function attachVirtualSocket(ws) { wss.connect(ws); }
+
