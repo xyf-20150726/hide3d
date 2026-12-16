@@ -967,6 +967,7 @@ function hostPublish(uid, rawStr) {
         if (p.ws === hostSockets.get(uid)) { if (p.team === 'hunt' && room.phase === 'prepare') team = 'hunt'; }
       }
     }
+    team = 'all';   // 统一走 all 通道，避免分队通道漏包导致对方卡在准备阶段
     pendingStateBox[team] = rawStr;
     pendingStateBox.dirty = true;
     return;
@@ -1166,6 +1167,7 @@ function handleMessage(m) {
       myDead = false;
       gotYou = true;
       youAt = Date.now();
+      prepareUntil = Date.now() + 15500;
       spectating = m.spectator === 1;
       me.team = m.team;
       me.spectator = spectating;
@@ -1955,13 +1957,17 @@ const JUMP_V = 5.9;   // 跳跃最高约 1.5 米
 let vy = 0;
 let jumpHeld = false;
 let myPounceAt = 0;
+let prepareUntil = 0;   // 本地准备阶段倒计时（防止状态包丢失后永远锁着不能动）
 
 function updateMovement(dt) {
   if (myId === null) return;
 
   // 准备阶段调查员被锁定，不能提前冲出去
-  const locked = stateRef.phase === 'prepare' && me.team === 'hunt';
-  const canMove = me.alive && !spectating && !locked;
+  // 额外保险：以本地 15 秒倒计时兜底，避免同步包丢了以后永远解不开锁
+  const lockedByState = stateRef.phase === 'prepare' && me.team === 'hunt';
+  const locked = lockedByState && Date.now() < prepareUntil;
+  // 能不能动：用自己的"死亡提示"状态判断，不再依赖可能滞后的同步包
+  const canMove = !myDead && !spectating && !locked;
   // 两队跑速一致，只有狂暴阶段变快
   const speed = me.rage ? SPEED_RAGE : SPEED;
 
