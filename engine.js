@@ -1084,9 +1084,7 @@ function doShoot(room, shooter, o, d) {
     if (q.team !== 'hide' || !q.alive || q === shooter) continue;
     if (room.phase === 'prepare') continue; // 准备阶段看不见，也打不到
     if (q.hideGrace && q.hideGrace > Date.now()) continue; // 刚吃完人隐身的那一下抓不到
-    const radius = q.hiding ? 0.7 : 0.8;   // 伪装好的目标更小一点
-    // 伪装成型的目标只有贴近了才认得出：超过 4.5 米，子弹就当打在一件普通道具上
-    if (q.hiding && Math.hypot(q.x - o[0], q.z - o[2]) > 4.5) continue;
+    const radius = q.hiding ? 1.0 : 0.8;   // 伪装好的人更容易被蹭到
     const t = rayPlayer(o[0], o[1], o[2], dx, dy, dz, q, radius, shootCap);
     if (t !== null && t < bestT) { best = q; bestT = t; }
   }
